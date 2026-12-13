@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-v0Cf6mu1z14CL0mWaRJZn15+WpWtLj3rPx6VpKV9Ees='; style-src 'sha256-acRsxVNntQSyiOfU0feznc/p8btwZP9ZTPJDyZG9elY='; connect-src https://janoos.ai/api/geheimnis/einreichen; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JANOOS Freigabe</title>
+<style>
+body { margin: 0; padding: 16px; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 20px; line-height: 1.45; background: #f4f4f2; color: #111; }
+main { max-width: 760px; margin: 0 auto; }
+h1 { font-size: 28px; margin: 8px 0 16px; }
+dl { margin: 0 0 16px; }
+dt { font-weight: 700; margin-top: 12px; }
+dd { margin: 2px 0 0; word-break: break-all; }
+pre { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 16px; white-space: pre-wrap; word-break: break-word; background: #fff; border: 2px solid #999; padding: 12px; max-height: 60vh; overflow: auto; }
+button { display: block; width: 100%; font-size: 24px; font-weight: 700; padding: 18px; margin: 20px 0; border: 0; border-radius: 12px; background: #0b5d1e; color: #fff; }
+button:disabled { background: #888; }
+.fp { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 30px; font-weight: 700; letter-spacing: 2px; }
+.fehler { color: #a00000; font-weight: 700; }
+.ok { color: #0b5d1e; font-weight: 700; }
+#status { font-size: 22px; }
+.warnung { background: #fff3c4; border: 2px solid #b58900; padding: 12px; font-weight: 700; }
+a.knopf { display: block; text-align: center; font-size: 22px; font-weight: 700; padding: 16px; margin: 16px 0; border-radius: 12px; background: #1f4e9c; color: #fff; text-decoration: none; }
+.zeichen { background: #ffd6d6; color: #a00000; font-weight: 700; }
+</style>
+</head>
+<body>
+<main>
+<h1>JANOOS Freigabe</h1>
+<div id="inhalt"></div>
+<p id="status" role="status" aria-live="polite"></p>
+</main>
+<script>
+"use strict";
+const ORIGIN = "https://janoos-freigabe.github.io";
+const RP_ID = "janoos-freigabe.github.io";
+const ZIEL_URL = "https://janoos.ai/api/geheimnis/einreichen";
+const PRAEFIX = "janoos-freigabe-v2|";
+const FELDER = ["a", "s", "z", "b", "h"];
+const MAX_FRAGMENT = 65536;
+const MAX_NUTZLAST = 1600;
+const MAX_ANZEIGE = 2 * 1024 * 1024;
+// Selbsttest beim Laden; derselbe Vektor wird in tests/test_freigabe_seite.py gegen
+// passkey_pruefen.challenge_v2 geprueft. Weicht die Rechnung ab, verweigert die Seite.
+const TESTVEKTOR = {
+  a: "kern-taste",
+  s: "0123456789abcdef0123456789abcdef01234567",
+  z: "dev",
+  b: "1800000000",
+  h: "14a58ed63d38b1f6b145596be328f6534bcc32924c0bda65ca7bb0d5518d6595",
+  n: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  challenge: "f5cb547d5e7f2c927d2a33a279f0063cf9abdcbf6862a987380f8d55bf884f6e"
+};
+const MUSTER = {
+  v: /^2$/, reg: /^1$/,
+  a: /^[a-z0-9-]{1,30}$/, s: /^[0-9a-f]{40}$/, z: /^(dev|fh1374|prod|wf)$/, b: /^[0-9]{1,12}$/,
+  h: /^[0-9a-f]{64}$/, n: /^[A-Za-z0-9_-]{43}$/, r: /^[A-Za-z0-9_-]{16,128}$/, d: /^[A-Za-z0-9_-]+$/,
+  c: /^[A-Za-z0-9_-]{43}$/, u: /^[A-Za-z0-9_-]{22}$/
+};
+const SCHLUESSEL_FREIGABE = ["v", "a", "s", "z", "b", "h", "n", "r", "d"];
+const SCHLUESSEL_REG = ["v", "reg", "c", "r", "u"];
+const ANKER_BEARBEITEN = "https://github.com/janoos-freigabe/janoos-freigabe.github.io/edit/main/anker.txt";
+// Alle Steuer- (Cc), Format- (Cf, u. a. Bidi/Nullbreite/Tags), Zeilen-/Absatztrenner (Zl, Zp), Privat- (Co)
+// und nicht zugewiesenen (Cn) Zeichen ausser Zeilenumbruch und Tabulator werden sichtbar als <U+XXXX> gezeigt.
+const UNSICHTBAR = /(?![\n\t])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}]/gu;
+
+const inhalt = document.getElementById("inhalt");
+const statusZeile = document.getElementById("status");
+
+function el(tag, text, klasse) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (klasse) e.className = klasse;
+  return e;
+}
+function status(text, klasse) { statusZeile.textContent = text; statusZeile.className = klasse || ""; }
+function fehler(text) { status(text, "fehler"); }
+
+function b64uDec(t) {
+  if (!/^[A-Za-z0-9_-]*$/.test(t) || t.length % 4 === 1) throw new Error("base64url ungültig");
+  let s = t.replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4) s += "=";
+  const bin = atob(s);
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+function b64uEnc(buf) {
+  const u = new Uint8Array(buf);
+  let s = "";
+  for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function hex(buf) { return Array.from(new Uint8Array(buf), x => x.toString(16).padStart(2, "0")).join(""); }
+async function sha256(bytes) { return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)); }
+
+// Challenge = SHA-256(UTF8(PRAEFIX + a|s|z|b|h|) || nonce(32))
+async function challengeV2(p) {
+  const kopf = new TextEncoder().encode(PRAEFIX + FELDER.map(f => p[f] + "|").join(""));
+  const nonce = b64uDec(p.n);
+  if (nonce.length !== 32) throw new Error("Nonce ist nicht 32 Byte");
+  const alles = new Uint8Array(kopf.length + nonce.length);
+  alles.set(kopf, 0);
+  alles.set(nonce, kopf.length);
+  return sha256(alles);
+}
+
+async function entpacken(bytes) {
+  const leser = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader();
+  const teile = [];
+  let laenge = 0;
+  for (;;) {
+    const { done, value } = await leser.read();
+    if (done) break;
+    laenge += value.length;
+    if (laenge > MAX_ANZEIGE) { await leser.cancel(); throw new Error("Anzeige zu groß"); }
+    teile.push(value);
+  }
+  const alles = new Uint8Array(laenge);
+  let pos = 0;
+  for (const t of teile) { alles.set(t, pos); pos += t.length; }
+  return alles;
+}
+
+function fw1(obj) {
+  const nutzlast = "fw1." + b64uEnc(new TextEncoder().encode(JSON.stringify(obj)));
+  if (nutzlast.length > MAX_NUTZLAST) throw new Error("Antwort des Passkeys ist zu lang");
+  return nutzlast;
+}
+
+async function senden(k, nutzlast) {
+  status("Wird gesendet …");
+  let antwort;
+  try {
+    antwort = await fetch(ZIEL_URL, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ k: k, chiffre: nutzlast }),
+      credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer"
+    });
+  } catch (e) {
+    fehler("Senden fehlgeschlagen (keine Verbindung zu janoos.ai).");
+    return false;
+  }
+  if (antwort.status === 200) { status("Übermittelt – Prüfung am Server folgt", "ok"); return true; }
+  if (antwort.status === 409) { status("Schon übermittelt – Prüfung am Server folgt", "ok"); return true; }
+  fehler("Fehler: janoos.ai antwortet mit Status " + antwort.status + ".");
+  return false;
+}
+
+function parameter() {
+  const frag = location.hash.slice(1);
+  if (frag.length === 0) throw new Error("Der Link enthält keine Angaben.");
+  if (frag.length > MAX_FRAGMENT) throw new Error("Der Link ist zu lang.");
+  const q = new URLSearchParams(frag);
+  const p = {};
+  for (const [k, v] of q) {
+    if (Object.prototype.hasOwnProperty.call(p, k)) throw new Error("Feld doppelt: " + k);
+    if (!Object.prototype.hasOwnProperty.call(MUSTER, k)) throw new Error("Unbekanntes Feld: " + k);
+    if (!MUSTER[k].test(v)) throw new Error("Feld ungültig: " + k);
+    p[k] = v;
+  }
+  const erwartet = p.reg === "1" ? SCHLUESSEL_REG : SCHLUESSEL_FREIGABE;
+  const vorhanden = Object.keys(p).sort().join(",");
+  if (vorhanden !== erwartet.slice().sort().join(",")) throw new Error("Der Link ist unvollständig oder hat falsche Felder.");
+  return p;
+}
+
+function sichtbarePre(text) {
+  const pre = el("pre");
+  let pos = 0;
+  for (const m of text.matchAll(UNSICHTBAR)) {
+    pre.appendChild(document.createTextNode(text.slice(pos, m.index)));
+    pre.appendChild(el("span", "<U+" + m[0].codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + ">", "zeichen"));
+    pos = m.index + m[0].length;
+  }
+  pre.appendChild(document.createTextNode(text.slice(pos)));
+  return pre;
+}
+
+function zeile(dl, titel, wert, klasse) {
+  dl.appendChild(el("dt", titel));
+  dl.appendChild(el("dd", wert, klasse));
+}
+
+async function freigabe(p) {
+  const anzeigeBytes = await entpacken(b64uDec(p.d));
+  const istHash = hex(await sha256(anzeigeBytes));
+  const bis = Number(p.b);
+  const datum = new Date(bis * 1000);
+  const dl = el("dl");
+  zeile(dl, "Art", p.a);
+  zeile(dl, "Ziel", p.z);
+  zeile(dl, "SHA", p.s);
+  zeile(dl, "Gültig bis", datum.toLocaleString("de-DE") + " (lokal) · " + datum.toISOString().replace("T", " ").replace(".000Z", " UTC"));
+  zeile(dl, "Anzeige-Hash", p.h);
+  inhalt.appendChild(dl);
+  inhalt.appendChild(el("h2", "Vollständige Anzeige"));
+  let anzeigeText;
+  try { anzeigeText = new TextDecoder("utf-8", { fatal: true }).decode(anzeigeBytes); }
+  catch (e) { fehler("Die Anzeige ist kein gültiges UTF-8. Nicht freigeben."); return; }
+  inhalt.appendChild(sichtbarePre(anzeigeText));
+  if (UNSICHTBAR.test(anzeigeText)) {
+    inhalt.appendChild(el("p", "Achtung: Die Anzeige enthält unsichtbare oder Steuerzeichen (rot markiert).", "warnung"));
+  }
+  UNSICHTBAR.lastIndex = 0;
+  if (istHash !== p.h) { fehler("Die Anzeige passt nicht zum Anzeige-Hash. Nicht freigeben."); return; }
+  if (!(bis > Date.now() / 1000)) { fehler("Dieser Link ist abgelaufen."); return; }
+  const knopf = el("button", "Freigeben");
+  knopf.type = "button";
+  inhalt.appendChild(knopf);
+  knopf.addEventListener("click", async () => {
+    knopf.disabled = true;
+    try {
+      if (!(bis > Date.now() / 1000)) { fehler("Dieser Link ist abgelaufen."); return; }
+      const challenge = await challengeV2(p);
+      status("Bitte mit dem Passkey bestätigen …");
+      const cred = await navigator.credentials.get({ publicKey: {
+        challenge: challenge, rpId: RP_ID, userVerification: "required", timeout: 120000 } });
+      const r = cred.response;
+      const nutzlast = fw1({ t: "get", id: b64uEnc(cred.rawId), ad: b64uEnc(r.authenticatorData),
+        cd: b64uEnc(r.clientDataJSON), sig: b64uEnc(r.signature) });
+      if (await senden(p.r, nutzlast)) return;
+    } catch (e) {
+      fehler("Nicht bestätigt: " + (e && e.message ? e.message : "abgebrochen"));
+    }
+    knopf.disabled = false;
+  });
+}
+
+async function registrierung(p) {
+  const challenge = b64uDec(p.c);
+  const nutzer = b64uDec(p.u);
+  if (challenge.length !== 32 || nutzer.length !== 16) throw new Error("Registrierungs-Link ungültig.");
+  inhalt.appendChild(el("p", "Nur anlegen, wenn du die Einrichtung gerade selbst gestartet hast. Hat dir jemand diesen Link geschickt, schließe die Seite.", "warnung"));
+  inhalt.appendChild(el("p", "Hier legst du einen Passkey für JANOOS-Freigaben an. Danach siehst du einen Fingerabdruck; vergleiche ihn mit dem am PC angezeigten und trage ihn selbst im Anker ein."));
+  const knopf = el("button", "Passkey anlegen");
+  knopf.type = "button";
+  inhalt.appendChild(knopf);
+  knopf.addEventListener("click", async () => {
+    knopf.disabled = true;
+    try {
+      status("Bitte den Passkey anlegen …");
+      const cred = await navigator.credentials.create({ publicKey: {
+        rp: { id: RP_ID, name: "JANOOS Freigabe" },
+        user: { id: nutzer, name: "eigentuemer", displayName: "JANOOS Eigentuemer" },
+        challenge: challenge,
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: { residentKey: "required", userVerification: "required" },
+        attestation: "none", timeout: 120000 } });
+      const r = cred.response;
+      if (r.getPublicKeyAlgorithm() !== -7) throw new Error("Passkey nutzt kein ES256");
+      const pk = r.getPublicKey();
+      if (!pk) throw new Error("Öffentlicher Schlüssel fehlt");
+      const fp64 = hex(await sha256(new Uint8Array(pk)));
+      const fp = fp64.slice(0, 16).match(/.{4}/g).join(" ");
+      inhalt.appendChild(el("h2", "Fingerabdruck"));
+      inhalt.appendChild(el("p", fp, "fp"));
+      inhalt.appendChild(el("p", "Diese Zeile (voller Fingerabdruck) trägst du im Anker ein – nur wenn die vier Gruppen oben mit dem am PC angezeigten Fingerabdruck übereinstimmen:"));
+      inhalt.appendChild(el("pre", "schluessel " + fp64));
+      const anker = el("a", "Fingerabdruck im Anker eintragen", "knopf");
+      anker.href = ANKER_BEARBEITEN;
+      anker.target = "_blank";
+      anker.rel = "noopener noreferrer";
+      inhalt.appendChild(anker);
+      const nutzlast = fw1({ t: "reg", id: b64uEnc(cred.rawId), ad: b64uEnc(r.getAuthenticatorData()),
+        cd: b64uEnc(r.clientDataJSON), pk: b64uEnc(pk), alg: -7 });
+      if (await senden(p.r, nutzlast)) return;
+    } catch (e) {
+      fehler("Nicht angelegt: " + (e && e.message ? e.message : "abgebrochen"));
+    }
+    knopf.disabled = false;
+  });
+}
+
+async function start() {
+  try {
+    if (window.top !== window.self) {
+      fehler("Diese Seite darf nicht eingebettet geöffnet werden.");
+      return;
+    }
+    if (hex(await challengeV2(TESTVEKTOR)) !== TESTVEKTOR.challenge) {
+      fehler("Selbsttest fehlgeschlagen – diese Seite verweigert jede Freigabe.");
+      return;
+    }
+    if (location.origin !== ORIGIN || !window.isSecureContext || !window.PublicKeyCredential) {
+      fehler("Diese Seite funktioniert nur unter " + ORIGIN + " in einem Browser mit Passkeys.");
+      return;
+    }
+    const p = parameter();
+    if (p.reg === "1") await registrierung(p); else await freigabe(p);
+  } catch (e) {
+    fehler(e && e.message ? e.message : "Unbekannter Fehler.");
+  }
+}
+start();
+</script>
+</body>
+</html>
